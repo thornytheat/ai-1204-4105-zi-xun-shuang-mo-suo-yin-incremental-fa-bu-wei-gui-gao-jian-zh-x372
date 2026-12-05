@@ -1,0 +1,24 @@
+{
+  "candidates": [
+    {
+      "candidate_id": "rrf_calibrated_default",
+      "note": "现网默认：RRF + 分通道校准融合，词法 0.48 / 向量 0.52",
+      "fusion": {"strategy": "rrf_calibrated", "rrf_k": 60, "lexical_weight": 0.48, "vector_weight": 0.52}
+    },
+    {
+      "candidate_id": "lexical_heavy",
+      "note": "词法偏重：BM25 校准权重上调",
+      "fusion": {"strategy": "rrf_calibrated", "rrf_k": 60, "lexical_weight": 0.7, "vector_weight": 0.3}
+    },
+    {
+      "candidate_id": "vector_heavy",
+      "note": "向量偏重：INT8 余弦校准权重上调",
+      "fusion": {"strategy": "rrf_calibrated", "rrf_k": 60, "lexical_weight": 0.3, "vector_weight": 0.7}
+    },
+    {
+      "candidate_id": "rrf_only_baseline",
+      "note": "纯 RRF 基线：不做分通道校准",
+      "fusion": {"strategy": "rrf_only", "rrf_k": 60, "lexical_weight": 0.5, "vector_weight": 0.5}
+    }
+  ]
+}

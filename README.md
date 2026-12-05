@@ -12,6 +12,7 @@
 - **合规摘除水位与乐观版本锁 (`takedown_barrier`)**：基于 SQLite WAL 的单调递增合规摘除水位与 `BEGIN IMMEDIATE` 乐观锁校验（TRAP-26），阻断过期写入与过时水位发布。
 - **双索引段合并压缩 (`segment_compactor`)**：合并多份增量倒排/向量段并物理清理违规摘除稿件，内置水位与配置哈希感知缓存失效机制（TRAP-54）。
 - **异构双路混合检索与安全评测 (`dual_index_search`)**：在合并前即可按实时摘除水位屏蔽违规稿件，采用 RRF + 分通道校准融合 BM25 与 INT8 量化余弦得分（TRAP-50），并提供空相关集安全评测指标（TRAP-43）。
+- **批量评测与选型裁定 (`eval_selection`)**：批次起始即固定 `(代际, 段快照, 校验和)` 内容版本（TRAP-61），评测期间新发布内容不混入未处理查询；迟到摘除统一清扫重判，已下架稿件不进入命中或漏召回（TRAP-63）；`batch_id + request_hash` 幂等重试不新增样本或结论（TRAP-67）；基准结论仅追加版本化、不在后台改数，摘除触及已判候选时由系统裁定受影响范围与新结论适用面并留存可回读校验和（TRAP-71）。
 - **代际日志与合规回滚 (`rollup_journal`)**：SQLite WAL 持久化代际指针切换，回滚历史代际时严格校验快照摘要并保留最新合规摘除水位，签发可审计回滚校验单。
 
 ## 快速运行
@@ -30,6 +31,14 @@ PYTHONPATH=src python3 -m news_vector_rollup.cli demo
 
 # 异常与降级场景：生效区间重叠、超大偏移词频、全零向量、过时乐观锁、缓存失效、空相关集评测
 PYTHONPATH=src python3 -m news_vector_rollup.cli degraded
+
+# 批量评测选型：固定内容快照 -> 迟到摘除清扫重判 -> 幂等重试 -> 结论后摘除裁定与版本化结论
+PYTHONPATH=src python3 -m news_vector_rollup.cli eval-demo
+
+# 对指定库执行批量评测（默认样例 sample_data/rollback_queries.json + configs/eval_candidates.json）
+PYTHONPATH=src python3 -m news_vector_rollup.cli eval-run --batch-id sel-001
+PYTHONPATH=src python3 -m news_vector_rollup.cli eval-adjudicate --batch-id sel-001
+PYTHONPATH=src python3 -m news_vector_rollup.cli eval-show --batch-id sel-001
 ```
 
 ### 3. 启动 HTTP JSON API 服务
@@ -58,6 +67,12 @@ curl -s http://127.0.0.1:18205/routes
 | `POST` | `/api/compact` | 合并活跃分段、物理清理已摘除稿件并刷新缓存 |
 | `POST` | `/api/rollback` | 回滚活跃指针至历史代际并输出签名合规校验单 |
 | `POST` | `/api/query` | 执行 BM25 + INT8 余弦融合检索与可选评测计算 |
+| `POST` | `/api/eval/batch` | 幂等执行批量评测并签发选型结论（同 `batch_id` 重试回读不新增） |
+| `GET` | `/api/eval/batches` | 列出评测批次及其水位与当前结论指针 |
+| `GET` | `/api/eval/batches/{batch_id}` | 回读基线报告与当前有效结论（校验和验证） |
+| `GET` | `/api/eval/batches/{batch_id}/conclusions` | 列出全部不可变结论版本 |
+| `GET` | `/api/eval/batches/{batch_id}/adjudications` | 列出迟到摘除裁定记录 |
+| `POST` | `/api/eval/batches/{batch_id}/adjudicate` | 对结论后到达的摘除执行系统裁定并可能签发新结论版本 |
 
 ## 文档索引
 

@@ -60,6 +60,7 @@ class DualIndexSearchService:
         *,
         segment_ids: list[str] | None = None,
         fusion_override: FusionConfig | None = None,
+        blocked_ids_override: set[str] | None = None,
     ) -> DualSearchResponse:
         if query.query_vector is not None and len(query.query_vector) != self.quant_service.dim:
             raise ValidationError(
@@ -67,6 +68,7 @@ class DualIndexSearchService:
                 {"dim": len(query.query_vector), "expected": self.quant_service.dim},
             )
         barrier = self.barrier_service.get_snapshot()
+        blocked = set(blocked_ids_override) if blocked_ids_override is not None else set(barrier.blocked_article_ids)
         loaded = self._load_active_segments(segment_ids=segment_ids)
         active_ids = [sid for sid, _, _ in loaded]
         q_tokens = tokenize_query_text(query.query_text)
@@ -76,7 +78,7 @@ class DualIndexSearchService:
             query_tokens=q_tokens,
             query_vector=query.query_vector,
             segments=loaded,
-            blocked_article_ids=set(barrier.blocked_article_ids),
+            blocked_article_ids=blocked,
             quant_service=self.quant_service,
             channel_filter=query.channel_filter,
         )

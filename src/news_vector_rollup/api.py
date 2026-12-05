@@ -8,11 +8,12 @@ import os
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from news_vector_rollup.cli import RollupRuntime
 from news_vector_rollup.core.segment_db import RollupError, ValidationError
 from news_vector_rollup.dual_index_search.contracts import DualSearchQuery
+from news_vector_rollup.eval_selection.contracts import BatchEvalRequest
 
 API_ROUTES: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and current watermark status"},
@@ -23,6 +24,12 @@ API_ROUTES: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/compact", "summary": "Compact active segments and purge taken-down items"},
     {"method": "POST", "path": "/api/rollback", "summary": "Roll back active generation with compliance receipt"},
     {"method": "POST", "path": "/api/query", "summary": "Execute BM25 + INT8 quantized cosine fused search"},
+    {"method": "POST", "path": "/api/eval/batch", "summary": "Run idempotent batch evaluation and issue selection conclusion"},
+    {"method": "GET", "path": "/api/eval/batches", "summary": "List evaluation batches with watermarks and conclusions"},
+    {"method": "GET", "path": "/api/eval/batches/{batch_id}", "summary": "Read back baseline report and current conclusion"},
+    {"method": "GET", "path": "/api/eval/batches/{batch_id}/conclusions", "summary": "List all immutable conclusion versions"},
+    {"method": "GET", "path": "/api/eval/batches/{batch_id}/adjudications", "summary": "List takedown adjudication records"},
+    {"method": "POST", "path": "/api/eval/batches/{batch_id}/adjudicate", "summary": "Adjudicate late takedowns against a concluded batch"},
 ]
 
 
@@ -128,6 +135,26 @@ def serve_request(
                 segment_ids=payload.get("segment_ids"),
             )
             return HTTPStatus.OK.value, response.to_dict()
+
+        if verb == "POST" and path == "/api/eval/batch":
+            payload = _parse_json_body(body_bytes)
+            request = BatchEvalRequest.from_dict(payload)
+            return HTTPStatus.OK.value, runtime.eval_selection.run_batch(request)
+
+        if path.startswith("/api/eval/batches"):
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 3 and verb == "GET":
+                return HTTPStatus.OK.value, runtime.eval_selection.list_batches()
+            if len(parts) >= 4:
+                batch_id = unquote(parts[3])
+                if len(parts) == 4 and verb == "GET":
+                    return HTTPStatus.OK.value, runtime.eval_selection.get_batch(batch_id)
+                if len(parts) == 5 and parts[4] == "conclusions" and verb == "GET":
+                    return HTTPStatus.OK.value, runtime.eval_selection.list_conclusions(batch_id)
+                if len(parts) == 5 and parts[4] == "adjudications" and verb == "GET":
+                    return HTTPStatus.OK.value, runtime.eval_selection.list_adjudications(batch_id)
+                if len(parts) == 5 and parts[4] == "adjudicate" and verb == "POST":
+                    return HTTPStatus.OK.value, runtime.eval_selection.adjudicate_late_takedowns(batch_id)
 
         return HTTPStatus.NOT_FOUND.value, {
             "error_code": "NOT_FOUND",

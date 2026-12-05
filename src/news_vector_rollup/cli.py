@@ -20,6 +20,8 @@ from news_vector_rollup.core.segment_db import (
 )
 from news_vector_rollup.dual_index_search.contracts import DualSearchQuery, FusionConfig
 from news_vector_rollup.dual_index_search.service import DualIndexSearchService
+from news_vector_rollup.eval_selection.contracts import BatchEvalRequest
+from news_vector_rollup.eval_selection.service import EvalSelectionService
 from news_vector_rollup.quant_vector_bucket.service import QuantVectorBucketService
 from news_vector_rollup.rollup_journal.service import RollupJournalService
 from news_vector_rollup.segment_compactor.contracts import (
@@ -86,6 +88,12 @@ class RollupRuntime:
             store=self.store,
             barrier_service=self.barrier,
             compactor_service=self.compactor,
+        )
+        self.eval_selection = EvalSelectionService(
+            store=self.store,
+            search_service=self.search,
+            barrier_service=self.barrier,
+            journal_service=self.journal,
         )
 
     def publish_batch(
@@ -183,6 +191,33 @@ class RollupRuntime:
 
 def _default_sample_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "sample_data"
+
+
+def _default_configs_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "configs"
+
+
+def load_eval_request(
+    *,
+    batch_id: str,
+    samples_path: Path | None = None,
+    candidates_path: Path | None = None,
+    metric: str = "ndcg_at_k",
+    tie_tolerance: float = 1e-9,
+) -> BatchEvalRequest:
+    """Load a BatchEvalRequest from query-sample and candidate-config JSON files."""
+    s_path = samples_path or (_default_sample_dir() / "rollback_queries.json")
+    c_path = candidates_path or (_default_configs_dir() / "eval_candidates.json")
+    samples = json.loads(Path(s_path).read_text(encoding="utf-8"))["queries"]
+    candidates = json.loads(Path(c_path).read_text(encoding="utf-8"))["candidates"]
+    return BatchEvalRequest.from_dict(
+        {
+            "batch_id": batch_id,
+            "samples": samples,
+            "candidates": candidates,
+            "rule": {"metric": metric, "tie_tolerance": tie_tolerance},
+        }
+    )
 
 
 def run_demo_scenario(sample_dir: Path | None = None) -> dict[str, Any]:
@@ -300,6 +335,94 @@ def run_degraded_scenario(sample_dir: Path | None = None) -> dict[str, Any]:
         }
 
 
+def run_eval_scenario(sample_dir: Path | None = None) -> dict[str, Any]:
+    """Batch selection demo: pinned snapshot, late takedown sweep, adjudicated re-conclusion."""
+    sdir = sample_dir or _default_sample_dir()
+    with tempfile.TemporaryDirectory(prefix="news_rollup_eval_") as tmp:
+        runtime = RollupRuntime(
+            db_path=Path(tmp) / "eval.db",
+            snapshot_dir=Path(tmp) / "snapshots",
+        )
+        stream_records = runtime.intake.load_jsonl_file(sdir / "breaking_news_stream.jsonl")
+        runtime.publish_batch(stream_records[:4], segment_id="seg_delta_01")
+        runtime.publish_batch(stream_records[4:], segment_id="seg_delta_02")
+
+        request = load_eval_request(batch_id="sel-demo-20261205")
+        late_events: list[dict[str, Any]] = []
+        new_article_id = "news-20261205-901"
+
+        def after_first_sample(idx: int, _name: str) -> None:
+            if idx != 0:
+                return
+            # 评测进行中发布新内容：尚未处理的查询不得混入这一版内容。
+            runtime.publish_batch(
+                [
+                    {
+                        "article_id": new_article_id,
+                        "version": 1,
+                        "title": "央行盘中再次降准 银行体系流动性进一步充裕",
+                        "body": "央行盘中公告再次下调存款准备金率，银行间隔夜流动性充裕，房贷利率预期稳定。",
+                        "channel": "finance",
+                        "publish_ts": 1764830000,
+                        "effective_from": 1764830000,
+                        "effective_to": 1764916400,
+                        "hot_score": 99.1,
+                        "embedding": [0.83, 0.45, -0.14, 0.28, 0.02, 0.63, -0.21, 0.34],
+                    }
+                ],
+                segment_id="seg_delta_03",
+            )
+            # 迟到的摘除事件：已下架稿件不得进入命中或漏召回。
+            rec, _ = runtime.barrier.record_takedown(
+                "news-20261204-006",
+                reason="late_compliance_correction",
+                operator_id="duty-editor-11",
+                severity="P1",
+            )
+            late_events.append(rec.to_dict())
+
+        first = runtime.eval_selection.run_batch(request, on_sample_completed=after_first_sample)
+        replay = runtime.eval_selection.run_batch(request)
+        versions_after_replay = runtime.eval_selection.list_conclusions(request.batch_id)["conclusions"]
+
+        # 基准结论发出后又有摘除触及已判候选：由系统裁定受影响范围与新结论适用面。
+        post_rec, _ = runtime.barrier.record_takedown(
+            "news-20261204-001",
+            reason="post_conclusion_legal_hold",
+            operator_id="legal-03",
+            severity="LEGAL",
+        )
+        adjudication = runtime.eval_selection.adjudicate_late_takedowns(request.batch_id)
+        readback = runtime.eval_selection.get_batch(request.batch_id)
+        conclusions = runtime.eval_selection.list_conclusions(request.batch_id)["conclusions"]
+
+        ranked_ids = {
+            aid
+            for ev in first["report"]["evidence"]
+            for aid in ev["ranked_article_ids"]
+        }
+        return {
+            "scenario": "eval-selection",
+            "status": "ok",
+            "batch_id": request.batch_id,
+            "late_events_during_run": late_events,
+            "pinned_segment_ids": first["report"]["pinned_segment_ids"],
+            "held_pinned_snapshot": first["report"]["held_pinned_snapshot"],
+            "live_generation_at_end": first["report"]["live_generation_at_end"],
+            "new_article_leaked_into_hits": new_article_id in ranked_ids,
+            "rescore_log": first["report"]["rescore_log"],
+            "baseline_conclusion": first["conclusion"],
+            "replay_returned_without_new_artifacts": bool(replay["replay"]),
+            "conclusion_versions_after_replay": len(versions_after_replay),
+            "post_conclusion_takedown": post_rec.to_dict(),
+            "adjudication": adjudication,
+            "readback_report_checksum_verified": readback["report_checksum_verified"],
+            "readback_current_conclusion_id": readback["current_conclusion_id"],
+            "conclusion_versions": [c["conclusion_id"] for c in conclusions],
+            "conclusion_checksums_verified": all(c["checksum_verified"] for c in conclusions),
+        }
+
+
 def _runtime_from_args(args: argparse.Namespace) -> RollupRuntime:
     db_path = args.db or os.environ.get("ROLLUP_DB_PATH", "/tmp/news_vector_rollup.db")
     snap_dir = args.snapshots or os.environ.get("ROLLUP_SNAPSHOT_DIR", "/tmp/news_vector_snapshots")
@@ -317,6 +440,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run normal end-to-end ingest, takedown, compact, and rollback demo")
     sub.add_parser("degraded", help="Run degraded anomaly verification scenario")
+    sub.add_parser("eval-demo", help="Run batch evaluation selection demo with late takedown adjudication")
+
+    p_eval_run = sub.add_parser("eval-run", help="Run idempotent batch evaluation over candidate fusion configs")
+    p_eval_run.add_argument("--batch-id", required=True)
+    p_eval_run.add_argument("--samples", help="Query samples JSON (default: sample_data/rollback_queries.json)")
+    p_eval_run.add_argument("--candidates", help="Candidate configs JSON (default: configs/eval_candidates.json)")
+    p_eval_run.add_argument(
+        "--metric",
+        default="ndcg_at_k",
+        choices=["precision_at_k", "recall_at_k", "ndcg_at_k", "mrr"],
+    )
+    p_eval_run.add_argument("--tie-tolerance", type=float, default=1e-9)
+
+    p_eval_adj = sub.add_parser("eval-adjudicate", help="Adjudicate late takedowns against a concluded batch")
+    p_eval_adj.add_argument("--batch-id", required=True)
+
+    p_eval_show = sub.add_parser("eval-show", help="Read back a batch report and its current conclusion")
+    p_eval_show.add_argument("--batch-id", required=True)
 
     p_ingest = sub.add_parser("ingest", help="Ingest breaking news JSON/JSONL file as a delta segment")
     p_ingest.add_argument("--input", required=True, help="Path to JSON or JSONL articles file")
@@ -356,6 +497,24 @@ def main(argv: list[str] | None = None) -> int:
             result = run_demo_scenario()
         elif args.command == "degraded":
             result = run_degraded_scenario()
+        elif args.command == "eval-demo":
+            result = run_eval_scenario()
+        elif args.command == "eval-run":
+            runtime = _runtime_from_args(args)
+            request = load_eval_request(
+                batch_id=args.batch_id,
+                samples_path=Path(args.samples) if args.samples else None,
+                candidates_path=Path(args.candidates) if args.candidates else None,
+                metric=args.metric,
+                tie_tolerance=args.tie_tolerance,
+            )
+            result = runtime.eval_selection.run_batch(request)
+        elif args.command == "eval-adjudicate":
+            runtime = _runtime_from_args(args)
+            result = runtime.eval_selection.adjudicate_late_takedowns(args.batch_id)
+        elif args.command == "eval-show":
+            runtime = _runtime_from_args(args)
+            result = runtime.eval_selection.get_batch(args.batch_id)
         elif args.command == "ingest":
             runtime = _runtime_from_args(args)
             input_path = Path(args.input)
